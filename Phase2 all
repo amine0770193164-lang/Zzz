@@ -1,0 +1,458 @@
+"""
+المرحلة 2: التحليل الفني الآلي (بدون مكتبات خارجية)
+يقرأ ملفات CSV التي أنشأتها المرحلة 1، ثم يحسب لكل سوق:
+  EMA 20/50/200 ، RSI ، MACD ، ATR ، ADX ، دعم ومقاومة
+ويجمع الأطر الزمنية (1d و 4h و 1h) في تقرير واحد وقرار حذر.
+
+تشغيل: شغّل phase1_lite.py أولاً لتحديث البيانات، ثم هذا الملف.
+ملف واحد يتضمن فلتر الأخبار (لا حاجة لـ news_filter.py).
+هذا تحليل آلي للتجربة والقياس، وليس توصية تداول.
+"""
+import os
+import sys
+import csv
+import time
+from datetime import datetime, timezone
+
+MARKETS = {
+    "XAUUSD": ("XAU/USD (الذهب)", 2),
+    "EURUSD": ("EUR/USD", 5),
+    "BTCUSD": ("BTC/USD", 2),
+    "SPX": ("S&P 500", 2),
+}
+TFS = ["1d", "4h", "1h"]
+PERIOD = {"1h": 3600, "4h": 14400, "1d": 86400}
+FMT = "%Y-%m-%d %H:%M:%S"
+
+VIRTUAL_CAPITAL = 10000.0   # رأس المال الافتراضي
+RISK_PCT = 0.5              # نسبة المخاطرة % من رأس المال الافتراضي
+ATR_STOP_MULT = 1.5         # وقف الخسارة = 1.5 × ATR (أربع ساعات)
+MIN_STRENGTH = 70           # أقل قوة إشارة لاعتبار الفرصة مرشحة
+MIN_ADX = 20                # أقل ADX لاعتبار السوق في اتجاه
+
+
+# ---------- العثور على البيانات ----------
+def find_data_dir():
+    cands = ["/storage/emulated/0/trading_advisor/data", "data"]
+    try:
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    except NameError:
+        pass
+    for d in cands:
+        if os.path.exists(os.path.join(d, "XAUUSD_1d.csv")):
+            return d
+    raise SystemExit("لم أجد ملفات البيانات. شغّل phase1_lite.py أولاً "
+                     "ومن نفس المجلد.")
+
+
+DATA_DIR = find_data_dir()
+
+import types
+
+# فلتر الأخبار مدمج داخل هذا الملف (لا يحتاج ملفاً آخر)
+_NEWS_SRC = r'''"""
+فلتر الأخبار الاقتصادية (بدون مكتبات خارجية)
+
+ترتيب المصادر:
+  1) جلب تلقائي من تقويم أسبوعي مجاني (مصدر غير رسمي، قد يتوقف أو يتغير)
+  2) نسخة محفوظة من آخر جلب ناجح (إن كانت أحدث من 8 أيام)
+  3) ملف يدوي news_manual.csv تكتب فيه الأخبار الكبرى بنفسك
+  4) إن لم يتوفر أي مصدر: تحذير صريح في التقرير (لا يتجاهل الأمر بصمت)
+
+الملف اليدوي، سطر لكل خبر، بتوقيت UTC:
+  2026-12-23 13:30,USD,قرار الفائدة الأمريكية
+"""
+import os
+import csv
+import json
+import time
+import urllib.request
+from datetime import datetime, timezone, timedelta
+
+URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+BEFORE_MIN = 120   # نمتنع قبل الخبر بساعتين
+AFTER_MIN = 60     # وبعده بساعة
+CACHE_MAX_DAYS = 8
+
+# العملات التي تؤثر على كل سوق
+RELEVANT = {
+    "XAUUSD": {"USD"},
+    "EURUSD": {"USD", "EUR"},
+    "BTCUSD": {"USD"},
+    "SPX": {"USD"},
+}
+
+STATE = {"events": [], "available": False, "note": "لم يُهيّأ"}
+
+TEMPLATE = (
+    "# أضف الأخبار الكبرى هنا، سطر لكل خبر، بتوقيت UTC\n"
+    "# الصيغة: التاريخ والوقت,العملة,الوصف\n"
+    "# مثال: 2026-12-23 13:30,USD,قرار الفائدة الأمريكية\n"
+)
+
+
+def _parse_auto(raw):
+    events = []
+    for e in raw:
+        if e.get("impact") != "High":
+            continue
+        try:
+            dt = datetime.fromisoformat(e["date"]).astimezone(timezone.utc)
+            events.append((dt, str(e.get("country", "")).upper(),
+                           str(e.get("title", ""))))
+        except Exception:
+            continue
+    return events
+
+
+def _auto(cache_path):
+    try:
+        req = urllib.request.Request(URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read().decode()
+        raw = json.loads(body)
+        events = _parse_auto(raw)
+        with open(cache_path, "w") as f:
+            f.write(body)
+        return events, "تلقائي"
+    except Exception:
+        pass
+    try:
+        if os.path.exists(cache_path):
+            age = time.time() - os.path.getmtime(cache_path)
+            if age < CACHE_MAX_DAYS * 86400:
+                with open(cache_path) as f:
+                    return _parse_auto(json.load(f)), "نسخة محفوظة"
+    except Exception:
+        pass
+    return None, None
+
+
+def _manual(path):
+    if not os.path.exists(path):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(TEMPLATE)
+        except Exception:
+            pass
+        return []
+    events = []
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.reader(f):
+            if not row or row[0].strip().startswith("#") or len(row) < 2:
+                continue
+            try:
+                dt = datetime.strptime(row[0].strip(), "%Y-%m-%d %H:%M")
+                dt = dt.replace(tzinfo=timezone.utc)
+                title = row[2].strip() if len(row) > 2 else ""
+                events.append((dt, row[1].strip().upper(), title))
+            except Exception:
+                continue
+    return events
+
+
+def init(data_dir):
+    base = os.path.join(data_dir, "..")
+    auto, how = _auto(os.path.join(base, "news_cache.json"))
+    manual = _manual(os.path.join(base, "news_manual.csv"))
+    now = datetime.now(timezone.utc)
+    manual_live = [e for e in manual if e[0] > now - timedelta(days=1)]
+    events = list(auto or []) + manual
+    if auto is not None and manual_live:
+        note = f"الأخبار: {how} + يدوي"
+    elif auto is not None:
+        note = f"الأخبار: {how}"
+    elif manual_live:
+        note = "الأخبار: من الملف اليدوي فقط (فشل الجلب التلقائي)"
+    else:
+        note = ("تحذير: فلتر الأخبار غير متاح (فشل الجلب ولا أخبار في "
+                "news_manual.csv). راجع التقويم الاقتصادي بنفسك.")
+    STATE["events"] = sorted(events)
+    STATE["available"] = auto is not None or bool(manual_live)
+    STATE["note"] = note
+    return note
+
+
+def check(market, now=None):
+    """يعيد (الحالة, نص): blocked / clear / unknown"""
+    if not STATE["available"]:
+        return "unknown", "غير مفحوصة"
+    now = now or datetime.now(timezone.utc)
+    rel = RELEVANT.get(market, {"USD"})
+    for dt, ccy, title in STATE["events"]:
+        if ccy not in rel:
+            continue
+        if dt - timedelta(minutes=BEFORE_MIN) <= now <= dt + timedelta(minutes=AFTER_MIN):
+            return "blocked", "خبر عالي التأثير: {} ({}) الساعة {} UTC".format(
+                title, ccy, dt.strftime("%m-%d %H:%M"))
+    return "clear", "لا خبر عالي التأثير قريب"
+
+
+def upcoming(hours=48, now=None):
+    now = now or datetime.now(timezone.utc)
+    end = now + timedelta(hours=hours)
+    return [e for e in STATE["events"]
+            if now - timedelta(minutes=AFTER_MIN) <= e[0] <= end
+            and e[1] in {"USD", "EUR"}]
+'''
+news_filter = types.ModuleType("news_filter")
+exec(_NEWS_SRC, news_filter.__dict__)
+NEWS_NOTE = news_filter.init(DATA_DIR)
+
+
+def load(name, tf, keep=600):
+    """يعيد قوائم: الأزمنة، الأعلى، الأدنى، الإغلاق (آخر keep شمعة مكتملة)"""
+    ts, hi, lo, cl = [], [], [], []
+    with open(os.path.join(DATA_DIR, f"{name}_{tf}.csv"), newline="") as f:
+        r = csv.reader(f)
+        next(r, None)
+        for row in r:
+            try:
+                t = int(datetime.strptime(row[0], FMT)
+                        .replace(tzinfo=timezone.utc).timestamp())
+                hi.append(float(row[2]))
+                lo.append(float(row[3]))
+                cl.append(float(row[4]))
+                ts.append(t)
+            except Exception:
+                continue
+    # نتجاهل آخر شمعة إن كانت لم تُغلق بعد
+    if ts and ts[-1] + PERIOD[tf] > time.time():
+        ts, hi, lo, cl = ts[:-1], hi[:-1], lo[:-1], cl[:-1]
+    return ts[-keep:], hi[-keep:], lo[-keep:], cl[-keep:]
+
+
+# ---------- المؤشرات ----------
+def ema(values, n):
+    k = 2.0 / (n + 1)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(v * k + out[-1] * (1 - k))
+    return out
+
+
+def rsi(close, n=14):
+    gains = losses = 0.0
+    for i in range(1, n + 1):
+        d = close[i] - close[i - 1]
+        gains += max(d, 0)
+        losses += max(-d, 0)
+    ag, al = gains / n, losses / n
+    for i in range(n + 1, len(close)):
+        d = close[i] - close[i - 1]
+        ag = (ag * (n - 1) + max(d, 0)) / n
+        al = (al * (n - 1) + max(-d, 0)) / n
+    if al == 0:
+        return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+
+def macd_hist(close):
+    e12, e26 = ema(close, 12), ema(close, 26)
+    line = [a - b for a, b in zip(e12, e26)]
+    sig = ema(line, 9)
+    return line[-1] - sig[-1]
+
+
+def true_ranges(h, l, c):
+    return [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+            for i in range(1, len(c))]
+
+
+def atr(h, l, c, n=14):
+    tr = true_ranges(h, l, c)
+    a = sum(tr[:n]) / n
+    for x in tr[n:]:
+        a = (a * (n - 1) + x) / n
+    return a
+
+
+def adx(h, l, c, n=14):
+    tr = true_ranges(h, l, c)
+    pdm, mdm = [], []
+    for i in range(1, len(c)):
+        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm.append(up if (up > dn and up > 0) else 0.0)
+        mdm.append(dn if (dn > up and dn > 0) else 0.0)
+    s_tr, s_p, s_m = sum(tr[:n]), sum(pdm[:n]), sum(mdm[:n])
+    dxs = []
+    for j in range(n - 1, len(tr)):
+        if j >= n:
+            s_tr = s_tr - s_tr / n + tr[j]
+            s_p = s_p - s_p / n + pdm[j]
+            s_m = s_m - s_m / n + mdm[j]
+        if s_tr == 0:
+            dxs.append(0.0)
+            continue
+        p, m = 100 * s_p / s_tr, 100 * s_m / s_tr
+        dxs.append(0.0 if p + m == 0 else 100 * abs(p - m) / (p + m))
+    a = sum(dxs[:n]) / n
+    for dx in dxs[n:]:
+        a = (a * (n - 1) + dx) / n
+    return a
+
+
+def levels(h, l, price, window=120, k=3):
+    """أقرب مقاومة فوق السعر وأقرب دعم تحته (من القمم والقيعان المحلية)"""
+    H, L = h[-window:], l[-window:]
+    ups, downs = [], []
+    for i in range(k, len(H) - k):
+        if H[i] == max(H[i - k:i + k + 1]) and H[i] > price:
+            ups.append(H[i])
+        if L[i] == min(L[i - k:i + k + 1]) and L[i] < price:
+            downs.append(L[i])
+    res = min(ups) if ups else max(H)
+    sup = max(downs) if downs else min(L)
+    return sup, res
+
+
+# ---------- تحليل إطار زمني واحد ----------
+def analyze_tf(name, tf):
+    ts, h, l, c = load(name, tf)
+    if len(c) < 250:
+        return None
+    e20, e50, e200 = ema(c, 20)[-1], ema(c, 50)[-1], ema(c, 200)[-1]
+    hist = macd_hist(c)
+    score = 0
+    score += 1 if c[-1] > e50 else -1
+    score += 1 if e20 > e50 else -1
+    score += 1 if e50 > e200 else -1
+    score += 1 if hist > 0 else -1
+    trend = 1 if score >= 3 else (-1 if score <= -3 else 0)
+    return {
+        "trend": trend, "score": score, "close": c[-1],
+        "rsi": rsi(c), "hist": hist, "adx": adx(h, l, c),
+        "atr": atr(h, l, c), "h": h, "l": l,
+    }
+
+
+TREND_TXT = {1: "صاعد", -1: "هابط", 0: "محايد"}
+
+
+# ---------- التقرير ----------
+def build_report(name):
+    title, dec = MARKETS[name]
+    a = {tf: analyze_tf(name, tf) for tf in TFS}
+    if any(v is None for v in a.values()):
+        return None, None
+    fmt = f"{{:.{dec}f}}"
+    price = a["1h"]["close"]
+    t = [a[tf]["trend"] for tf in TFS]
+
+    # اتجاه موحد؟
+    direction = 0
+    if t.count(1) == 3:
+        direction, align = 1, 40
+    elif t.count(-1) == 3:
+        direction, align = -1, 40
+    elif t.count(1) == 2 and t.count(0) == 1:
+        direction, align = 1, 20
+    elif t.count(-1) == 2 and t.count(0) == 1:
+        direction, align = -1, 20
+    else:
+        align = 0
+
+    adx4 = a["4h"]["adx"]
+    atr4 = a["4h"]["atr"]
+    rsi4 = a["4h"]["rsi"]
+    sup, res = levels(a["4h"]["h"], a["4h"]["l"], price)
+
+    strength = 0
+    if direction != 0:
+        strength += align
+        strength += round(min(adx4 / 40.0, 1.0) * 20)
+        strength += 5 * sum(1 for tf in TFS
+                            if (a[tf]["hist"] > 0) == (direction == 1))
+        r = rsi4 if direction == 1 else 100 - rsi4
+        strength += 10 if r < 70 else (5 if r < 80 else 0)
+        room = (res - price) if direction == 1 else (price - sup)
+        room_atr = room / atr4 if atr4 > 0 else 0
+        strength += 15 if room_atr >= 2 else (8 if room_atr >= 1 else 0)
+
+    # القرار
+    if direction == 0:
+        decision = "انتظار: تعارض بين الأطر الزمنية"
+    elif adx4 < MIN_ADX:
+        decision = "انتظار: السوق في حالة تذبذب (ADX منخفض)"
+    elif strength < MIN_STRENGTH:
+        decision = "انتظار تأكيد: الإشارة غير كافية"
+    else:
+        side = "شراء" if direction == 1 else "بيع"
+        decision = f"مرشح {side}، بانتظار تأكيد الدخول منك"
+
+    candidate = decision.startswith("مرشح")
+    if news_filter:
+        n_status, n_txt = news_filter.check(name)
+    else:
+        n_status, n_txt = "unknown", "غير مفحوصة"
+    if candidate and n_status == "blocked":
+        decision = "انتظار: " + n_txt
+        candidate = False
+    elif candidate and n_status == "unknown":
+        decision += " (تحذير: الأخبار غير مفحوصة)"
+    if candidate:
+        stop = price - direction * ATR_STOP_MULT * atr4
+        stop_txt = fmt.format(stop) + f"  (مرجعي: {ATR_STOP_MULT}×ATR)"
+    else:
+        stop_txt = "غير محدد حتى تتضح نقطة الدخول"
+
+    risk_amt = VIRTUAL_CAPITAL * RISK_PCT / 100
+    lines = [
+        f"{title} – تقرير تحليلي",
+        f"السعر: {fmt.format(price)}",
+        "الاتجاه: يومي {} | 4س {} | ساعة {}".format(*[TREND_TXT[x] for x in t]),
+        "حالة السوق: {} (ADX-4h = {:.0f})".format(
+            "اتجاه" if adx4 >= MIN_ADX else "تذبذب", adx4),
+        f"RSI-4h: {rsi4:.0f}",
+        f"دعم: {fmt.format(sup)} | مقاومة: {fmt.format(res)}",
+        f"قوة الإشارة: {strength}/100",
+        f"الأخبار: {n_txt}",
+        f"القرار: {decision}",
+        f"وقف الخسارة: {stop_txt}",
+        f"المخاطرة المقترحة: {RISK_PCT}% من رأس المال الافتراضي ({risk_amt:.0f})",
+    ]
+    row = [
+        datetime.now(timezone.utc).strftime(FMT), name, fmt.format(price),
+        TREND_TXT[t[0]], TREND_TXT[t[1]], TREND_TXT[t[2]],
+        f"{adx4:.1f}", strength, decision,
+        fmt.format(stop) if candidate else "",
+    ]
+    return "\n".join(lines), row
+
+
+def main():
+    log_path = os.path.join(DATA_DIR, "..", "signals_log.csv")
+    new_file = not os.path.exists(log_path)
+    rows = []
+    for name in MARKETS:
+        try:
+            text, row = build_report(name)
+        except Exception as e:
+            print(f"{name}: خطأ في التحليل: {e}\n")
+            continue
+        if text is None:
+            print(f"{name}: بيانات غير كافية\n")
+            continue
+        print(text)
+        print("-" * 34)
+        rows.append(row)
+    if rows:
+        with open(log_path, "a", newline="") as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow(["time_utc", "market", "price", "trend_1d",
+                            "trend_4h", "trend_1h", "adx_4h", "strength",
+                            "decision", "stop"])
+            w.writerows(rows)
+    print("ملاحظات:")
+    print("- " + NEWS_NOTE)
+    if news_filter:
+        for dt, ccy, title in news_filter.upcoming(48):
+            print("  قادم: {} {} {} UTC".format(
+                ccy, title, dt.strftime("%m-%d %H:%M")))
+    print("- هذه نتيجة آلية للتجربة والقياس، وليست إشارة تداول.")
+    print("- كل تقرير يُسجَّل في signals_log.csv لقياس دقته لاحقاً.")
+
+
+if __name__ == "__main__":
+    main()
