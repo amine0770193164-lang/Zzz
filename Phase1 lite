@@ -1,0 +1,172 @@
+"""
+المرحلة 1 (نسخة خفيفة): جمع بيانات الأسواق بدون أي مكتبة خارجية.
+تعمل على Pydroid مباشرة بدون pip.
+
+الأسواق: الذهب (عقود آجلة GC=F)، EUR/USD، البيتكوين، S&P 500
+الأطر: 1h و 4h و 1d  (4h تُبنى من 1h)
+- بيانات الساعة تغطي نحو 730 يوماً، وهي متأخرة قليلاً (للتحليل لا للتنفيذ اللحظي).
+- التشغيل المتكرر يحدّث الجديد فقط.
+"""
+import os
+import csv
+import json
+import time
+import urllib.request
+import urllib.parse
+from datetime import datetime, timezone
+
+MARKETS = {
+    "XAUUSD": "GC=F",
+    "EURUSD": "EURUSD=X",
+    "BTCUSD": "BTC-USD",
+    "SPX": "^GSPC",
+}
+BASE = {
+    "1h": {"interval": "1h", "range": "730d"},
+    "1d": {"interval": "1d", "range": "10y"},
+}
+MAX_GAP_DAYS = {"1h": 4, "4h": 4, "1d": 5}
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+FMT = "%Y-%m-%d %H:%M:%S"
+
+
+def pick_dir():
+    for d in ["/storage/emulated/0/trading_advisor/data", "data"]:
+        try:
+            os.makedirs(d, exist_ok=True)
+            t = os.path.join(d, ".test")
+            open(t, "w").close()
+            os.remove(t)
+            return d
+        except Exception:
+            continue
+    raise SystemExit("تعذّر إنشاء مجلد للحفظ")
+
+
+DATA_DIR = pick_dir()
+
+
+def path_for(name, tf):
+    return os.path.join(DATA_DIR, f"{name}_{tf}.csv")
+
+
+def load(name, tf):
+    """يقرأ الملف المحفوظ: dict {epoch: (o, h, l, c, v)}"""
+    p = path_for(name, tf)
+    rows = {}
+    if not os.path.exists(p):
+        return rows
+    with open(p, newline="") as f:
+        r = csv.reader(f)
+        next(r, None)
+        for row in r:
+            try:
+                ts = int(datetime.strptime(row[0], FMT)
+                         .replace(tzinfo=timezone.utc).timestamp())
+                rows[ts] = tuple(float(x) for x in row[1:6])
+            except Exception:
+                continue
+    return rows
+
+
+def save(name, tf, rows):
+    with open(path_for(name, tf), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["datetime", "Open", "High", "Low", "Close", "Volume"])
+        for ts in sorted(rows):
+            t = datetime.fromtimestamp(ts, tz=timezone.utc).strftime(FMT)
+            w.writerow([t, *rows[ts]])
+
+
+def fetch(symbol, interval, rng=None, start=None):
+    base = "https://query1.finance.yahoo.com/v8/finance/chart/"
+    url = base + urllib.parse.quote(symbol, safe="") + f"?interval={interval}"
+    if start is not None:
+        url += f"&period1={int(start)}&period2={int(time.time())}"
+    else:
+        url += f"&range={rng}"
+    last_err = None
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode())
+            res = data["chart"]["result"][0]
+            ts_list = res.get("timestamp") or []
+            q = res["indicators"]["quote"][0]
+            out = {}
+            for i, ts in enumerate(ts_list):
+                o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
+                if None in (o, h, l, c):
+                    continue
+                v = q["volume"][i] or 0
+                out[int(ts)] = (o, h, l, c, float(v))
+            return out
+        except Exception as e:
+            last_err = e
+            time.sleep(2)
+    print(f"  تعذّر الجلب: {last_err}")
+    return {}
+
+
+def update_base(name, symbol, tf):
+    old = load(name, tf)
+    cfg = BASE[tf]
+    if old:
+        start = max(old) - 3 * 86400
+        new = fetch(symbol, cfg["interval"], start=start)
+    else:
+        new = fetch(symbol, cfg["interval"], rng=cfg["range"])
+    old.update(new)
+    return old
+
+
+def to_4h(rows_1h):
+    buckets = {}
+    for ts in sorted(rows_1h):
+        b = ts // 14400 * 14400
+        o, h, l, c, v = rows_1h[ts]
+        if b not in buckets:
+            buckets[b] = [o, h, l, c, v]
+        else:
+            x = buckets[b]
+            x[1] = max(x[1], h)
+            x[2] = min(x[2], l)
+            x[3] = c
+            x[4] += v
+    return {b: tuple(x) for b, x in buckets.items()}
+
+
+def check(rows, tf):
+    if not rows:
+        return (0, "-", "-", "-", "-")
+    keys = sorted(rows)
+    gaps = sum(1 for a, b in zip(keys, keys[1:])
+               if b - a > MAX_GAP_DAYS[tf] * 86400)
+    bad = sum(1 for k in keys if rows[k][1] < rows[k][2] or rows[k][3] <= 0)
+    fmt = "%Y-%m-%d"
+    first = datetime.fromtimestamp(keys[0], tz=timezone.utc).strftime(fmt)
+    last = datetime.fromtimestamp(keys[-1], tz=timezone.utc).strftime(fmt + " %H:%M")
+    return (len(keys), first, last, gaps, bad)
+
+
+def main():
+    print("حفظ البيانات في:", DATA_DIR)
+    summary = []
+    for name, symbol in MARKETS.items():
+        print(f"== {name} ({symbol})")
+        d1h = update_base(name, symbol, "1h")
+        d1d = update_base(name, symbol, "1d")
+        d4h = to_4h(d1h)
+        for tf, rows in (("1h", d1h), ("4h", d4h), ("1d", d1d)):
+            if rows:
+                save(name, tf, rows)
+            summary.append((name, tf) + check(rows, tf))
+    print("\n===== ملخص جودة البيانات =====")
+    print(f"{'market':8}{'tf':4}{'bars':>6}  {'first':11}{'last':17}{'gaps':>5}{'bad':>5}")
+    for s in summary:
+        print(f"{s[0]:8}{s[1]:4}{s[2]:>6}  {str(s[3]):11}{str(s[4]):17}{str(s[5]):>5}{str(s[6]):>5}")
+
+
+if __name__ == "__main__":
+    main()
