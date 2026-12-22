@@ -1,0 +1,257 @@
+"""
+المرحلة 6: حساب التداول الافتراضي (بدون مال حقيقي ولا مكتبات خارجية)
+
+يقرأ المرشحين من signals_log.csv (تسجّلهم phase2) ويفتح لهم صفقات وهمية
+بنفس قواعد الاختبار التاريخي:
+  - المخاطرة 0.5% من رصيد الحساب الافتراضي لكل صفقة
+  - وقف الخسارة كما في التقرير (1.5×ATR)، والخروج بعد 24 ساعة إن لم يُضرب الوقف
+  - فترة تهدئة 24 ساعة لكل سوق، وصفقتان مفتوحتان كحد أقصى (الأسواق مترابطة)
+  - إيقاف فتح صفقات جديدة ليومٍ خسر فيه الحساب 2% أو أكثر
+  - لا تُفتح صفقة إن كان فلتر الأخبار غير مفحوص وقت التقرير
+
+كل تشغيل يعيد حساب الحساب كاملاً من السجل والأسعار، فلا يتلف شيء
+إن أعدت التشغيل أو فاتك يوم. النتائج تُحفظ في paper_trades.csv.
+
+تشغيل: phase1_lite.py ثم phase2_all.py ثم هذا الملف.
+"""
+import os
+import csv
+import math
+import time
+from bisect import bisect_left, bisect_right
+from datetime import datetime, timezone
+
+START_CAPITAL = 10000.0
+RISK_PCT = 0.5
+HOLD_H = 24
+DAILY_LOSS_PCT = 2.0
+MAX_OPEN = 2
+TARGET_TRADES = 100
+COST_PCT = {"XAUUSD": 0.02, "EURUSD": 0.01, "BTCUSD": 0.10, "SPX": 0.02}
+FMT = "%Y-%m-%d %H:%M:%S"
+
+
+def find_data_dir():
+    cands = ["/storage/emulated/0/trading_advisor/data", "data"]
+    try:
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+    except NameError:
+        pass
+    for d in cands:
+        if os.path.exists(os.path.join(d, "XAUUSD_1h.csv")):
+            return d
+    raise SystemExit("لم أجد ملفات البيانات. شغّل phase1_lite.py أولاً.")
+
+
+DATA_DIR = find_data_dir()
+LOG_PATH = os.path.join(DATA_DIR, "..", "signals_log.csv")
+OUT_PATH = os.path.join(DATA_DIR, "..", "paper_trades.csv")
+
+
+def to_ts(s):
+    return int(datetime.strptime(s, FMT).replace(tzinfo=timezone.utc).timestamp())
+
+
+def day(t):
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def stamp(t):
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+_cache = {}
+
+
+def series(name):
+    if name in _cache:
+        return _cache[name]
+    ts, hi, lo, cl = [], [], [], []
+    with open(os.path.join(DATA_DIR, f"{name}_1h.csv"), newline="") as f:
+        r = csv.reader(f)
+        next(r, None)
+        for row in r:
+            try:
+                t = to_ts(row[0])
+                hi.append(float(row[2]))
+                lo.append(float(row[3]))
+                cl.append(float(row[4]))
+                ts.append(t)
+            except Exception:
+                continue
+    _cache[name] = (ts, hi, lo, cl)
+    return _cache[name]
+
+
+def settle(m, start_ts, entry, d, dist, now):
+    """يحاكي صفقة واحدة. start_ts = بداية الساعة التي سُجّل فيها التقرير."""
+    ts, hi, lo, cl = series(m)
+    cost_r = entry * COST_PCT[m] / 100.0 / dist
+    stop = entry - d * dist
+    target = start_ts + HOLD_H * 3600
+    i0 = bisect_left(ts, start_ts)
+    for x in range(i0, len(ts)):
+        bar_end = ts[x] + 3600
+        if bar_end > target:
+            break
+        if (d == 1 and lo[x] <= stop) or (d == -1 and hi[x] >= stop):
+            return {"status": "مغلقة", "close_t": min(bar_end, now),
+                    "exit": stop, "R": -1.0 - cost_r, "reason": "ضرب الوقف"}
+    if ts and target <= now and target <= ts[-1] + 3600:
+        idx = bisect_right(ts, target - 3600) - 1
+        price = cl[idx] if idx >= i0 else entry
+        return {"status": "مغلقة", "close_t": target, "exit": price,
+                "R": d * (price - entry) / dist - cost_r, "reason": "انتهت المدة"}
+    price = cl[-1] if ts and ts[-1] >= start_ts else entry
+    return {"status": "مفتوحة", "close_t": None, "exit": price,
+            "R": d * (price - entry) / dist - cost_r, "reason": ""}
+
+
+def read_candidates():
+    if not os.path.exists(LOG_PATH):
+        raise SystemExit("لا يوجد signals_log.csv. شغّل phase2_all.py أولاً.")
+    out, skipped_news = [], 0
+    with open(LOG_PATH, newline="") as f:
+        for row in csv.DictReader(f):
+            dec = row.get("decision", "")
+            if not dec.startswith("مرشح"):
+                continue
+            if "تحذير" in dec:
+                skipped_news += 1
+                continue
+            try:
+                out.append({
+                    "t": to_ts(row["time_utc"]), "m": row["market"],
+                    "price": float(row["price"]), "stop": float(row["stop"]),
+                    "st": int(float(row["strength"])),
+                    "d": 1 if "شراء" in dec else -1,
+                })
+            except Exception:
+                continue
+    return sorted(out, key=lambda x: x["t"]), skipped_news
+
+
+def run():
+    now = int(time.time())
+    cands, skip_news = read_candidates()
+    skipped = {"news": skip_news, "cooldown": 0, "open": 0, "daily": 0, "data": 0}
+    trades = []
+    for c in cands:
+        t, m = c["t"], c["m"]
+        if not os.path.exists(os.path.join(DATA_DIR, f"{m}_1h.csv")):
+            skipped["data"] += 1
+            continue
+        if any(x["m"] == m and t < x["open_t"] + HOLD_H * 3600 for x in trades):
+            skipped["cooldown"] += 1
+            continue
+        done = [x for x in trades if x["status"] == "مغلقة" and x["close_t"] <= t]
+        equity = START_CAPITAL + sum(x["pnl"] for x in done)
+        if len(trades) - len(done) >= MAX_OPEN:
+            skipped["open"] += 1
+            continue
+        today_pnl = sum(x["pnl"] for x in done if day(x["close_t"]) == day(t))
+        if today_pnl <= -DAILY_LOSS_PCT / 100.0 * equity:
+            skipped["daily"] += 1
+            continue
+        dist = abs(c["price"] - c["stop"])
+        if dist <= 0:
+            skipped["data"] += 1
+            continue
+        risk_amt = equity * RISK_PCT / 100.0
+        start_ts = t - t % 3600
+        o = settle(m, start_ts, c["price"], c["d"], dist, now)
+        trades.append({
+            "id": len(trades) + 1, "m": m, "dir": c["d"], "open_t": t,
+            "entry": c["price"], "stop": c["stop"], "st": c["st"],
+            "size": risk_amt / dist, "risk": risk_amt,
+            "status": o["status"], "close_t": o["close_t"], "exit": o["exit"],
+            "R": o["R"], "reason": o["reason"], "pnl": o["R"] * risk_amt,
+        })
+    return trades, skipped, now
+
+
+def save(trades):
+    with open(OUT_PATH, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "market", "side", "open_time", "entry", "stop",
+                    "strength", "size_units", "risk_amount", "status",
+                    "close_time", "exit_price", "R", "pnl", "reason"])
+        for x in trades:
+            w.writerow([x["id"], x["m"], "buy" if x["dir"] == 1 else "sell",
+                        stamp(x["open_t"]), x["entry"], x["stop"], x["st"],
+                        f"{x['size']:.6f}", f"{x['risk']:.2f}", x["status"],
+                        stamp(x["close_t"]) if x["close_t"] else "",
+                        x["exit"], f"{x['R']:.3f}", f"{x['pnl']:.2f}", x["reason"]])
+
+
+def main():
+    trades, skipped, now = run()
+    save(trades)
+    closed = sorted([x for x in trades if x["status"] == "مغلقة"],
+                    key=lambda x: x["close_t"])
+    opened = [x for x in trades if x["status"] == "مفتوحة"]
+
+    equity = START_CAPITAL + sum(x["pnl"] for x in closed)
+    peak, mdd, cur = START_CAPITAL, 0.0, START_CAPITAL
+    for x in closed:
+        cur += x["pnl"]
+        peak = max(peak, cur)
+        mdd = max(mdd, (peak - cur) / peak * 100)
+
+    print("===== الحساب الافتراضي =====")
+    print(f"الرصيد: {equity:.2f} (البداية {START_CAPITAL:.0f}) | "
+          f"{(equity / START_CAPITAL - 1) * 100:+.2f}%")
+    print(f"أقصى تراجع: {mdd:.2f}%")
+
+    n = len(closed)
+    print(f"\nالصفقات المغلقة: {n} من هدف {TARGET_TRADES}")
+    if n:
+        Rs = [x["R"] for x in closed]
+        avg = sum(Rs) / n
+        sd = math.sqrt(sum((r - avg) ** 2 for r in Rs) / (n - 1)) if n > 1 else 0
+        ci = 1.96 * sd / math.sqrt(n)
+        gp = sum(r for r in Rs if r > 0)
+        gl = -sum(r for r in Rs if r < 0)
+        wins = sum(1 for r in Rs if r > 0)
+        stops = sum(1 for x in closed if x["reason"] == "ضرب الوقف")
+        print(f"ربحوا: {100 * wins / n:.0f}% | ضربوا الوقف: {100 * stops / n:.0f}%")
+        print(f"متوسط R: {avg:+.2f} (±{ci:.2f}) | PF: "
+              f"{gp / gl:.2f}" if gl > 0 else f"متوسط R: {avg:+.2f} (±{ci:.2f})")
+        print("\nآخر الصفقات المغلقة:")
+        for x in closed[-5:]:
+            print(f"{x['m']} {'شراء' if x['dir'] == 1 else 'بيع'} "
+                  f"{stamp(x['open_t'])} | {x['reason']} | R: {x['R']:+.2f}")
+
+    print(f"\nالصفقات المفتوحة: {len(opened)}")
+    for x in opened:
+        print(f"{x['m']} {'شراء' if x['dir'] == 1 else 'بيع'} منذ "
+              f"{stamp(x['open_t'])} | الدخول {x['entry']} | الوقف {x['stop']} "
+              f"| R الحالي: {x['R']:+.2f}")
+
+    last = max((series(m)[0][-1] for m in COST_PCT
+                if os.path.exists(os.path.join(DATA_DIR, f"{m}_1h.csv"))
+                and series(m)[0]), default=0)
+    if last and now - last > 6 * 3600:
+        print(f"\nتنبيه: آخر تحديث للأسعار {stamp(last)} UTC. شغّل phase1_lite.py "
+              "ثم أعد التشغيل ليُحدَّث الحساب.")
+
+    sk = {k: v for k, v in skipped.items() if v}
+    if sk:
+        names = {"news": "أخبار غير مفحوصة", "cooldown": "تهدئة 24س",
+                 "open": "حد الصفقات المفتوحة", "daily": "حد الخسارة اليومي",
+                 "data": "بيانات ناقصة"}
+        print("\nمرشحون لم تُفتح لهم صفقات: " +
+              " | ".join(f"{names[k]}: {v}" for k, v in sk.items()))
+
+    print("\n-- حكم مبدئي --")
+    if n < TARGET_TRADES:
+        print(f"{n} صفقة فقط: لا يصح أي حكم قبل {TARGET_TRADES}، ولا مال حقيقي.")
+    else:
+        print("وصلت للعدد الأدنى. قارن متوسط R ومداه مع الاختبار التاريخي،")
+        print("ولا تنتقل لمال حقيقي إلا إذا ثبتت النتيجة وتجاوز حدها الأدنى الصفر.")
+    print("\nهذا حساب وهمي: التنفيذ الحقيقي يضيف انزلاقاً وفجوات قد تسوء النتيجة.")
+    print(f"السجل الكامل في: {os.path.abspath(OUT_PATH)}")
+
+
+if __name__ == "__main__":
+    main()
