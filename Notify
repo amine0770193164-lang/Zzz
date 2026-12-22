@@ -1,0 +1,201 @@
+"""
+إرسال تنبيهات تيليغرام (بدون مكتبات خارجية)
+
+يعمل بعد phase2 و phase6 داخل التشغيل التلقائي، ويرسل:
+  1) تنبيه "مرشح شراء/بيع" عند ظهور مرشح جديد (مرة لكل سوق كل 24 ساعة)
+  2) ملخص يومي واحد بعد الساعة 08:00 UTC ليتأكد أن النظام حي
+  3) تحذير إن توقف جلب الأسعار
+  4) تحذير إن فشل التشغيل (بالخيار --failure)
+
+الأسرار تُقرأ من المتغيرين TELEGRAM_TOKEN و TELEGRAM_CHAT_ID.
+بالخيار --dry تُطبع الرسائل ولا تُرسل (للتجربة).
+"""
+import os
+import sys
+import csv
+import json
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+STATE_PATH = "state.json"
+LOG_PATH = "signals_log.csv"
+TRADES_PATH = "paper_trades.csv"
+DATA_DIR = "data"
+FMT = "%Y-%m-%d %H:%M:%S"
+
+FRESH_MAX_AGE_H = 3        # لا نرسل تنبيهاً لسجل أقدم من هذا
+ALERT_COOLDOWN_H = 24      # تنبيه واحد لكل سوق كل 24 ساعة
+HEARTBEAT_HOUR_UTC = 8
+STALE_AFTER_H = 6          # البيتكوين يتداول دائماً؛ تأخره يعني عطل الجلب
+STALE_WARN_EVERY_H = 12
+START_CAPITAL = 10000.0
+
+NAMES = {"XAUUSD": "الذهب", "EURUSD": "EUR/USD",
+         "BTCUSD": "البيتكوين", "SPX": "S&P 500"}
+
+DRY = "--dry" in sys.argv
+
+
+def to_ts(s):
+    return int(datetime.strptime(s, FMT).replace(tzinfo=timezone.utc).timestamp())
+
+
+def send(text):
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if DRY:
+        print("----- [تجربة: لم يُرسل] -----")
+        print(text)
+        return True
+    if not token or not chat:
+        print("خطأ: TELEGRAM_TOKEN أو TELEGRAM_CHAT_ID غير مضبوط في الأسرار.")
+        sys.exit(1)
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+        with urllib.request.urlopen(urllib.request.Request(url, data=data),
+                                    timeout=20) as r:
+            ok = r.status == 200
+        print("أُرسلت رسالة تيليغرام" if ok else "فشل الإرسال")
+        return ok
+    except Exception as e:
+        print("فشل الإرسال:", type(e).__name__)
+        return False
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            s = json.load(f)
+    except Exception:
+        s = {}
+    s.setdefault("sent_keys", [])
+    s.setdefault("last_alert", {})
+    s.setdefault("heartbeat_day", "")
+    s.setdefault("stale_warn", 0)
+    return s
+
+
+def save_state(s):
+    s["sent_keys"] = s["sent_keys"][-200:]
+    with open(STATE_PATH, "w") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1, sort_keys=True)
+
+
+def read_log():
+    rows = []
+    if not os.path.exists(LOG_PATH):
+        return rows
+    with open(LOG_PATH, newline="") as f:
+        for row in csv.DictReader(f):
+            try:
+                row["_t"] = to_ts(row["time_utc"])
+                rows.append(row)
+            except Exception:
+                continue
+    return rows
+
+
+def alert_text(row):
+    side = "شراء" if "شراء" in row["decision"] else "بيع"
+    return (
+        f"🔔 مرشح {side}: {NAMES.get(row['market'], row['market'])}\n"
+        f"السعر: {row['price']}\n"
+        f"وقف الخسارة المرجعي: {row['stop']}\n"
+        f"قوة الإشارة: {row['strength']}/100\n"
+        f"الاتجاه: يومي {row['trend_1d']} | 4س {row['trend_4h']} | "
+        f"ساعة {row['trend_1h']}\n"
+        f"المخاطرة المقترحة: 0.5% من رأس المال\n"
+        f"الوقت: {row['time_utc']} UTC\n\n"
+        "هذا تنبيه آلي للتجربة وليس أمراً. راجع الرسم والأخبار قبل أي قرار، "
+        "وضع وقف الخسارة دائماً."
+    )
+
+
+def paper_summary():
+    if not os.path.exists(TRADES_PATH):
+        return "الحساب الافتراضي: لا صفقات بعد"
+    closed = opened = 0
+    pnl = 0.0
+    with open(TRADES_PATH, newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("status") == "مغلقة":
+                closed += 1
+                pnl += float(row.get("pnl") or 0)
+            else:
+                opened += 1
+    return (f"الحساب الافتراضي: {START_CAPITAL + pnl:.0f} | "
+            f"مغلقة {closed}/100 | مفتوحة {opened}")
+
+
+def last_candle_ts(market):
+    p = os.path.join(DATA_DIR, f"{market}_1h.csv")
+    try:
+        with open(p) as f:
+            lines = f.read().strip().splitlines()
+        return to_ts(lines[-1].split(",")[0])
+    except Exception:
+        return 0
+
+
+def main():
+    now = int(time.time())
+    state = load_state()
+
+    if "--failure" in sys.argv:
+        send("⚠️ فشل تشغيل المستشار التلقائي. افتح تبويب Actions في GitHub "
+             "لترى السبب.")
+        return
+
+    rows = read_log()
+
+    # 1) تنبيهات المرشحين الجدد
+    for row in rows:
+        d = row.get("decision", "")
+        if not d.startswith("مرشح") or "تحذير" in d:
+            continue
+        if now - row["_t"] > FRESH_MAX_AGE_H * 3600:
+            continue
+        key = f"{row['market']}|{row['time_utc']}"
+        if key in state["sent_keys"]:
+            continue
+        last = state["last_alert"].get(row["market"], 0)
+        if now - last < ALERT_COOLDOWN_H * 3600:
+            continue
+        if send(alert_text(row)):
+            state["sent_keys"].append(key)
+            state["last_alert"][row["market"]] = row["_t"]
+
+    # 2) تحذير توقف الأسعار
+    latest = last_candle_ts("BTCUSD")
+    if now - latest > STALE_AFTER_H * 3600 and \
+            now - state["stale_warn"] > STALE_WARN_EVERY_H * 3600:
+        if send("⚠️ الأسعار لم تتحدث منذ أكثر من 6 ساعات (قد يكون مصدر "
+                "البيانات حجب الطلب). التحليل الحالي قديم."):
+            state["stale_warn"] = now
+
+    # 3) الملخص اليومي
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    hour = datetime.now(timezone.utc).hour
+    if hour >= HEARTBEAT_HOUR_UTC and state["heartbeat_day"] != today and rows:
+        newest = {}
+        for row in rows:
+            newest[row["market"]] = row
+        lines = ["📊 ملخص المستشار (النظام يعمل)"]
+        for m, name in NAMES.items():
+            r = newest.get(m)
+            if r:
+                dec = r["decision"].split("،")[0].split("(")[0].strip()
+                lines.append(f"{name}: {dec} (قوة {r['strength']})")
+        lines.append(paper_summary())
+        lines.append("لا تنبيه شراء/بيع يعني أنه لا مرشح الآن، وهذا المتوقع غالباً.")
+        if send("\n".join(lines)):
+            state["heartbeat_day"] = today
+
+    save_state(state)
+
+
+if __name__ == "__main__":
+    main()
